@@ -1,0 +1,9 @@
+# 项目根标记 + pytest 配置。本文件不承载可安装包元数据：
+# 依赖唯一真源为 requirements.txt（精确锁定）与 constraints.txt（全量传递依赖），
+# 由 Dockerfile COPY 进镜像安装；容器靠镜像 ENV PYTHONPATH=/app 导入包，
+# 不执行 pip install -e .。版本真源唯一为 call_history/__init__.py 的 __version__。
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"

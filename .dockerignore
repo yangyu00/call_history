@@ -1,0 +1,11 @@
+# 白名单式：只放行构建实际 COPY 的文件进入构建上下文，其余源码、文档、data、
+# .env 一律不进。镜像 Dockerfile 只取 requirements*.txt 与 constraints.txt；
+# 运行期由 -v <项目根>:/app 挂卷 + --env-file 注入配置，构建上下文无需 .env。
+# 放行清单由 tests/test_deploy_consistency.py 守卫。
+*
+**
+!Dockerfile
+!Dockerfile.test
+!requirements.txt
+!requirements-dev.txt
+!constraints.txt

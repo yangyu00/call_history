@@ -1,0 +1,10 @@
+# 离线自检镜像：在运行时镜像之上只叠加 dev 依赖，生产容器不含 pytest/httpx。
+# 构建：docker build -f Dockerfile.test -t docker.io/library/call_history:test .
+ARG BASE_IMAGE=docker.io/library/call_history:runtime
+FROM ${BASE_IMAGE}
+
+COPY requirements-dev.txt constraints.txt /tmp/
+RUN pip install --no-cache-dir \
+      -i https://mirrors.cloud.tencent.com/pypi/simple \
+      -c /tmp/constraints.txt -r /tmp/requirements-dev.txt \
+    && rm -f /tmp/requirements-dev.txt /tmp/constraints.txt

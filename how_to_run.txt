@@ -1,0 +1,334 @@
+call_history 容器运行说明（run.sh 使用手册）
+======================================================
+
+0. 文档口径
+-----------
+  本文只讲 run.sh 怎么跑：运行方式、模式、环境变量、端口/挂载口径、
+  容器命名与日志、优雅停止、启动后自检与排障。
+
+  架构与数据契约见 README.md；数据模型见 docs/schema.md。
+  部署方式只有 Docker：镜像 = 运行环境（Python 3.12-slim + 全量锁定依赖），
+  代码/配置/data 由 -v <项目根>:/app 挂卷提供，改代码无需重建镜像。
+  唯一入口：python3 -m call_history.cli（任务）与 python3 -m call_history.api（查询）；
+  容器侧统一由 run.sh 转调，不执行 pip install -e .
+  （镜像 ENV PYTHONPATH=/app 已固定）。
+
+
+1. 前置条件
+-----------
+  * docker CLI 与 daemon 可用；推荐把两个镜像包（一个 mysql、一个本项目）
+    放进项目根 docker_image/，直接 ./run.sh 一键 load 并完成全部部署；
+    详见第 3 节「一键部署」。也可自行 build / load 后沿用手工流程
+    （AUTO_BOOTSTRAP=0 跳过自动准备）：
+    构建运行时镜像：docker build -t docker.io/library/call_history:runtime .
+    构建自检镜像（仅 ./run.sh test 需要，先构建运行时镜像）：
+      docker build -f Dockerfile.test -t docker.io/library/call_history:test .
+    PULL_POLICY=never 只用本地引用，不回源 registry。
+  * run.sh 放在项目根目录；项目根默认是 run.sh 所在目录（可用
+    PROJECT_ROOT_OVERRIDE 覆盖），容器内工作目录与挂载点固定为 /app，不可覆盖。
+  * 整个项目目录以 -v <项目根>:/app 挂进容器，源码、.env、data/、锁文件、
+    状态与归档都在宿主机；挂卷覆盖镜像内 /app 同名内容。
+    镜像 tag 与运行代码没有版本绑定关系；运行版本可查
+      curl -s http://127.0.0.1:23456/ops/status
+    返回 version / source_revision，归档日志头也记 source=<SOURCE_REVISION>。
+  * .env 随项目一同提供（默认 <项目根>/.env，可用 ENV_FILE 覆盖）。docker --env-file
+    注入进程环境，config.py 只读环境变量；改 .env 后需重启容器。
+    .env 的值一律不加成对引号：docker --env-file 不剥离引号，run.sh 的
+    reject_quoted_env_values() 会在起容器前报错退出（退出码 2），避免部署脚本
+    读到的端口/口令与容器内实际环境变量静默错位。
+    .dockerignore 是白名单，只放行 5 个构建所需文件（2 个 Dockerfile 与 3 个依赖清单）；.env 不进构建
+    上下文，运行期配置由 -v 挂卷 + --env-file 提供。
+    部署必需连接参数（SFTP_HOST/USER/PASSWORD/REMOTE_DIR 与
+    MYSQL_HOST/USER/PASSWORD/DB）缺失时启动期直接报错，不静默回落默认值。
+  * 容器内 127.0.0.1 指向自身：.env 的 MYSQL_HOST 写 host.docker.internal，
+    run.sh 默认注入 --add-host=host.docker.internal:host-gateway 映射到宿主机网关。
+    改用 host 网络或自建 bridge 时用 ADD_HOST_OPT=0 关闭该参数并相应调整 MYSQL_HOST。
+    .env 的 APP_TIMEZONE 须与注入的 TZ 一致（run.sh 启动前校验；只对真正要起
+    容器的模式生效，logs / stop 等纯运维动作不受运维 shell 本地 TZ 影响）。
+  * 容器名：api 常驻容器默认 call_history-api（CONTAINER_NAME 可覆盖），
+    importer 常驻容器默认 call_history-importer（IMPORTER_CONTAINER_NAME 可覆盖）。
+  * 一键部署会自动完成 CREATE DATABASE / CREATE USER / GRANT 与首次建表
+    （检查表不齐时才执行 --init-db），无需手工执行。手工流程仍需：
+      CREATE DATABASE IF NOT EXISTS call_history
+        DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+    与 ./run.sh exec python3 -m call_history.cli --init-db。
+
+
+2. 容器进程结构与端口
+----------------------
+  常驻容器（./run.sh 一键编排先起 MySQL，再拉起 api 与 importer）：
+    call_history-mysql     mysql:8.0（一键编排自动 load 并创建）
+                           -p 23608:3306，-v <项目根>/mysql_data:/var/lib/mysql
+                           MYSQL_ROOT_PASSWORD=liushui666，MYSQL_ROOT_HOST=%
+                           --security-opt seccomp=unconfined（跟随全局 --seccomp / SECCOMP_OPT）
+    call_history-api       python3 -m call_history.api
+                           -p 23456:23456（PORT_MAP 可覆盖）、镜像 HEALTHCHECK 生效
+    call_history-importer  python3 -m call_history.cli --daemon
+                           --no-healthcheck（镜像 HEALTHCHECK 探 api 端口，此容器无监听）
+                           导入主循环每轮重算补导水位；每日清理由独立清理线程执行
+
+  一次性容器（独立容器名 <api名>-task-<时间戳>-<PID>）：
+    ./run.sh once YYYYMMDD [可加 --no-poll]   手工补导
+    ./run.sh cleanup                          手工强制重跑当日清理
+    ./run.sh check                            离线配置自检
+    ./run.sh exec <命令...>                   透传任意命令
+    ./run.sh test                             pytest -q 离线回归（用 TEST_IMAGE）
+
+  daemon 内两条独立执行线：导入主循环（低频守护）+ 独立清理线程
+  （maintenance.run_cleanup_loop 低频唤醒 maybe_cleanup()，由 ops_log 单行 CAS
+  抢占保证每业务日只执行一次）；该线程每低频轮次还独立复位僵死 running，
+  不受当日清理槽限制。
+  探测节奏收敛到一层：窗口内高频轮询由导入链路内层 wait_for_remote_ready()
+  按 POLL_INTERVAL_SECONDS 驱动，daemon 外层只按 IDLE_POLL_INTERVAL_SECONDS
+  低频挑选目标与等待，不再维护第二套 15s/300s 计时器；历史日期由内层降为
+  单次探测。就绪轮询在跨容器导入锁之外，锁内只做状态 CAS → 单次下载 →
+  入库 → 归档 → 标记，不会长期占锁挡住手工补导。
+  ./run.sh cleanup 是手工 force 入口，与清理线程共用抢占槽。
+  导入在窗口内长轮询时清理线程仍可运行，停止事件对两者同时生效。
+
+  镜像 HEALTHCHECK：--interval=60s --timeout=10s --start-period=10s --retries=3，
+  CMD 用 urllib 探 http://127.0.0.1:23456/healthz（仅进程级存活，不探 DB）。
+  DB 就绪用 http://127.0.0.1:23456/readyz 单独排障，不参与 HEALTHCHECK；
+  一次性容器一律 --no-healthcheck。
+  运行时镜像不含 dev 依赖，也不设 CMD：所有命令必须由 run.sh 显式给出。
+
+
+3. 用 run.sh 启动
+-----------------
+  ./run.sh [--seccomp unconfined|0|<profile.json>] [模式] [参数...]
+
+  一键部署（推荐，默认模式 up 自动执行，AUTO_BOOTSTRAP=1）：
+    前提：把两个镜像包放进 docker_image/，文件名含 mysql 的视为 MySQL 镜像，
+    其余视为本项目镜像；也可用 MYSQL_IMAGE_FILE / APP_IMAGE_FILE 显式指定。
+    直接执行 ./run.sh，按顺序自动完成：
+      1) 检查 mysql / 本项目镜像是否已 load，未 load 则 docker load，并把
+         镜像 tag 对齐到 MYSQL_IMAGE / IMAGE 引用；
+      2) 检查 call_history-mysql 容器：未起则创建，mkdir -p mysql_data/ 并
+         -v <项目根>/mysql_data:/var/lib/mysql，root 口令 liushui666，
+         -p 23608:3306，--security-opt seccomp=unconfined（跟随全局 --seccomp，
+         默认 SECCOMP_OPT=unconfined，设 0 则不传）；已存在但未运行则 docker start，
+         绝不重建以免动数据，若当前 SecurityOpt 不含期望值会给出告警；
+      3) 以带口令的 mysql -uroot -N -B -e 'SELECT 1' 轮询等待 MySQL 就绪，自动 CREATE DATABASE / USER / GRANT；
+         校验 .env 的 MYSQL_PORT 与 MYSQL_HOST_PORT 一致，不一致即报错退出
+         （run.sh 不写回 .env）；
+      4) resolve_shard_count() 一次 docker run 从挂卷代码的 config 解析部署契约
+         （config.SHARD_COUNT / TABLE_PREFIX / API_PORT），sync_api_port() 校验
+         PORT_MAP 容器侧端口；按解析出的表前缀检查 import_log 与分表数量，
+         不齐时用应用镜像一次性执行 --init-db；
+      5) 最后启动 api 与 importer 两个常驻容器。
+    重复执行是幂等的：镜像已 load、表已齐备都直接跳过；应用常驻容器**逐个**
+    判断状态，已 running 的跳过、其余各自拉起，因此单个容器挂掉后 ./run.sh
+    能只补起它，不会被另一个 running 容器挡住。
+    AUTO_BOOTSTRAP=0 可跳过 1)~4)，沿用手工部署流程。
+    注意：自动建表要借用本项目镜像执行 --init-db，因此本项目镜像的「load」
+    提前到建表之前；「启动」严格是最后一步。
+
+  模式（清单唯一事实源为 run.sh 的 MODES 数组，由
+  tests/test_deploy_consistency.py 守卫 case 分支与 usage() 同步）：
+    up                  默认：一次启动 api 与 schedule 两个常驻容器
+    api                 只启动查询服务常驻容器
+    schedule            只启动导入 daemon 常驻容器（含每日清理）
+    once YYYYMMDD       一次性补导容器（可加 --no-poll）
+    cleanup             手工强制重跑当日清理
+    check               python3 -m call_history.cli --check 离线自检
+    exec <命令...>      透传任意命令
+    test                python3 -m pytest -q 离线回归（TEST_IMAGE）
+    logs [api|schedule] 跟踪常驻容器日志（不停容器）
+    stop                SIGTERM 优雅停止两个常驻容器，归档日志后删除
+    help                显示 usage()
+
+  示例：
+    ./run.sh                                   # = up
+    ./run.sh api                               # 只起查询服务
+    ./run.sh once 20261229
+    ./run.sh once 20261229 --no-poll
+    ./run.sh cleanup
+    ./run.sh check
+    ./run.sh exec python3 -c 'import os;print(os.getuid(),os.getgid())'
+    ./run.sh test
+    ./run.sh logs schedule
+    ./run.sh stop
+
+  常驻容器：docker run -d --restart unless-stopped，不加 --rm，失败时容器与日志都保留；
+  一次性/交互模式：--rm -i [-t]，退出即清理，且自动 --no-healthcheck 与独立容器名。
+
+
+4. 环境变量（run.sh 读取，全部可覆盖）
+--------------------------------------
+  IMAGE=docker.io/library/call_history:runtime
+  TEST_IMAGE=docker.io/library/call_history:test
+  CONTAINER_NAME=call_history-api
+  IMPORTER_CONTAINER_NAME=call_history-importer
+  PROJECT_ROOT_OVERRIDE=...     覆盖项目根（默认 run.sh 所在目录）
+  ENV_FILE=<项目根>/.env        注入 --env-file
+  PORT_MAP=23456:23456          api 容器端口映射；容器侧须等于 config.API_PORT（sync_api_port 校验）
+  ADD_HOST_OPT=host.docker.internal:host-gateway  容器内访问宿主机 MySQL；0=关闭
+  TZ=Asia/Shanghai              注入 -e TZ，须与 APP_TIMEZONE 一致
+  PULL_POLICY=never             --pull 取值（never=只用本地引用）
+  RESTART_POLICY=unless-stopped 常驻容器重启策略
+  STOP_TIMEOUT=180              stop 时 docker stop 等待优雅收尾的秒数
+  STARTUP_CHECK_SECONDS=3       后台启动后的秒退检测等待秒数，0=关闭
+  SECCOMP_OPT=unconfined        seccomp 设置，0 关闭 / 其它值换自定义 profile
+                               对 MySQL 容器与所有应用容器一致生效
+  CH_RUN_LOG=<项目根>/data/run.log
+  RUN_LOG_MAX_BYTES=20971520    归档日志上限，超过后只保留最近一半
+  DOCKER_LOG_LIMIT=1            1=限制容器 json-file 日志；非 json-file 驱动设 0
+  DOCKER_LOG_MAX_SIZE=10m / DOCKER_LOG_MAX_FILE=3
+  SOURCE_REVISION=...           源码版本；默认 git > 挂载卷源码指纹，注入 -e 供 /ops/status 返回
+
+  一键编排专用（run.sh 读取，全部可覆盖）：
+  AUTO_BOOTSTRAP=1             1=默认自动准备；0=跳过（已有环境快速重启）
+  IMAGE_DIR=<项目根>/docker_image  镜像包目录
+  MYSQL_IMAGE_FILE / APP_IMAGE_FILE=...  显式指定镜像包，跳过自动探测
+  MYSQL_IMAGE=mysql:8.0        MySQL 镜像引用（load 后按此引用对齐 tag）
+  MYSQL_CONTAINER_NAME=call_history-mysql
+  MYSQL_ROOT_PASSWORD=liushui666  root 口令；应用账号口令仍取 .env 的 MYSQL_PASSWORD
+  MYSQL_HOST_PORT=23608        宿主机映射端口；.env 的 MYSQL_PORT 须一致（不写回）
+  MYSQL_DATA_DIR=<项目根>/mysql_data  对应 /var/lib/mysql，不存在自动创建
+  MYSQL_READY_RETRIES=60 / MYSQL_READY_INTERVAL=2  就绪等待次数与间隔秒
+  部署契约不由 run.sh 维护：启动期 resolve_shard_count() 一次从挂卷代码的
+  config.SHARD_COUNT / TABLE_PREFIX / API_PORT 单点解析，改代码即生效，
+  无需同步第二份常量；ensure_schema() 的分表正则与 sync_api_port() 都复用解析结果。
+
+  全局选项 --seccomp <值> 与 SECCOMP_OPT 等价，且对 MySQL 容器、应用常驻容器、
+  一次性容器一致生效；已存在的 MySQL 容器不重建，仅在当前 SecurityOpt 不含
+  期望值时打印告警（要使其生效需先 docker rm 该容器，数据在 mysql_data/ 不丢）。
+
+  应用配置：SFTP_ / MYSQL_ / APP_ 等 .env 键由 docker --env-file 注入进程环境，
+  优先级「容器环境变量 > config.py 内置默认值」；config.py 不读 .env 文件。
+  契约口径（命名/调度/轮询/分表）只由 config.py 维护，.env 不要复制整套默认值。
+  完整可调项清单见 .env.example（全为注释）。
+  校验分层：validate_runtime() 由 API / CLI 都调用，validate() 仅 CLI 调用；
+  三个 MYSQL_*_TIMEOUT 均须 <= QUERY_TIMEOUT_SECONDS，
+  BATCH_SIZE * SHARD_COUNT 不得超过 MAX_BUFFERED_ROWS，
+  MIN_IMPORT_ROWS 须 > 0（有效行数下限，0 会让空文件被判成功）。
+  deps.verify() 还逐一比对镜像内已安装的传递依赖版本与 constraints.txt。
+  单次查询最长等待 QUERY_TIMEOUT_SECONDS（默认 15s），超时返回 504；
+  在途容量（QUERY_WORKERS + query_queue_size() 排队位）满载由非阻塞信号量
+  立即拒绝返回 503，不卡事件循环。
+  容量契约：MAX_PHONE_NUMBERS 必须 <= 在途容量，由 validate_runtime() 启动期
+  强校验；query_queue_size() 在 QUERY_QUEUE_SIZE=0 时按
+  max(QUERY_WORKERS*4, MAX_PHONE_NUMBERS-QUERY_WORKERS) 自动推导，保证合法
+  批量请求不会被必然拒成 503。过载/单点失败时已提交的 Future 会被显式取消。
+  新增校验：ATTEMPT_COOLDOWN_SECONDS > 0（触顶日期冷却后自动回水位）；
+  IMPORT_LOCK_BACKEND 仅允许 fcntl（默认，共享 bind mount）/ mysql（GET_LOCK，
+  多主机多副本）。
+
+
+5. 容器命名、日志与清理
+------------------------
+  * 常驻容器名固定；一次性模式自动用 <api名>-task-<时间戳>-<PID>，不占常驻容器名。
+  * prepare_name：同名常驻容器 running 时拒绝启动（提示用 ./run.sh logs 或 stop）；
+    exited 时先 archive_logs 再清理，然后继续启动。
+  * 常驻容器带 --restart <RESTART_POLICY> 与 --log-opt max-size/max-file 轮转
+    （DOCKER_LOG_LIMIT=0 可关闭）。
+  * archive_logs 按 ${CH_RUN_LOG}.since 游标只把上次归档以来的增量
+    docker logs --timestamps 追加到挂载卷内持久文件（默认 data/run.log），
+    容器删掉数据不丢且不会重复堆积；归档头写入 image=<镜像引用> 与
+    source=<SOURCE_REVISION>。SOURCE_REVISION 默认 git rev-parse，无 git 时
+    取挂载卷源码内容指纹。trim_run_log 超过 RUN_LOG_MAX_BYTES 时只保留最近一半。
+  * 应用侧保留期清理由 daemon 内聚（ops_log 抢占 + 结果落库），容器日志轮转与之相互独立。
+
+
+6. 优雅停止（重要）
+-------------------
+  docker stop 会向 PID 1 发 SIGTERM；Python 默认行为直接终止进程，finally 不执行。
+  本项目 cli.main() 注册 SIGTERM/SIGINT handler：
+    置停止事件 + sftp_import.request_shutdown()
+    → 锁外就绪等待被中断时直接返回未就绪、不写 DB 状态（日期仍在补导水位）
+    → 锁内下载与入库两段用 _shutdown 可中断等待，尽快抛 ImportInterrupted
+    → 两段统一落 mark_not_ready（不累加 attempts、留在补导水位）→ 循环退出
+    → finally close_session() 释放复用 SSH/SFTP 长连接
+  仅真异常落 mark_failed；僵死 running 由清理线程每低频轮次兜底复位。
+
+  ./run.sh stop 对 api 与 importer 两个常驻容器依次执行 docker stop -t
+  STOP_TIMEOUT（默认 180s），再 archive_logs 与 docker rm -f。
+  MySQL 容器与 mysql_data/ 数据卷**不在 stop 范围内**，常驻保留，避免重启丢数据；
+  确需停止请手工 docker stop call_history-mysql。
+
+  退出码：0 成功；1 文件未就绪；2 配置/参数错误；3 运行异常；
+          75 导入锁被另一容器持有（EX_TEMPFAIL，供编排层区分锁竞争与漏跑）。
+
+
+7. 自检与排障
+--------------
+  验收成功信号：
+    ./run.sh check     打印「配置自检通过」与配置摘要 + 镜像依赖契约校验，退出码 0
+    ./run.sh test      pytest -q 全绿（TEST_IMAGE 内已含 dev 依赖，无需联网装包）
+    curl -s http://127.0.0.1:23456/healthz      -> {"status":"ok"}（进程存活）
+    curl -s http://127.0.0.1:23456/readyz       -> {"status":"ready"}（DB 就绪）
+    curl -s http://127.0.0.1:23456/ops/status   -> version / source_revision / cleanup / import 状态
+    ./run.sh exec python3 -m call_history.cli --init-db  建表成功
+
+  接口验证：
+    curl -s -X POST http://127.0.0.1:23456/api/callRecordEcho \
+         -H 'Content-Type: application/json' -d '{"phone_number":"15020868271"}'
+    curl -s -X POST http://127.0.0.1:23456/api/multiCallRecordsEcho \
+         -H 'Content-Type: application/json' -d '{"phone_numbers":["13734384951","13658622721"]}'
+  交互式文档在 /docs。查询接口只注册上面这两个精确路径。
+
+  清理闭环排障（先看 /ops/status 的 cleanup 字段）：
+    state=running   daemon 正在清理；超过 STALE_RUNNING_SECONDS 会自动允许重新抢占
+    state=error     本次清理失败，error 字段有原因，下轮按状态重试
+    due=true        当日尚未清理，可能是 daemon 未运行；用 ./run.sh cleanup 手工强制
+    reset_stale     最近一轮清理线程复位的僵死 running 条数（与当日清理槽位解耦，单独写回）
+
+  导入侧排障（看 /ops/status 的 import 字段）：
+    states          各 status 的文件数；failed 长期不为 0 说明有真失败
+    recent_failures 最近真失败明细（file_name / call_date / attempts / row_count / error）
+    exhausted       attempts 达 MAX_IMPORT_ATTEMPTS 已暂退水位的日期，需 --date 手工重试
+    min_import_rows 有效行数下限（MIN_IMPORT_ROWS）
+    suspicious      已标 done 但有效行数低于下限的存量日期（历史上被错标的空导入），
+                    需 ./run.sh once YYYYMMDD 核对后补导
+    not_ready       正常等待或优雅停止，不累加 attempts，无需人工介入
+
+  常见排障：
+  * 启动即退出码 2：./run.sh check 看配置校验项，多半是部署必需参数未由 --env-file 注入、
+    APP_TIMEZONE 与 TZ 不一致、.env 的值用了成对引号、窗口先后、MIN_IMPORT_ROWS 非正数、
+    QUERY_WORKERS > POOL_SIZE、参数组合非法，
+    或镜像内已装依赖（含传递依赖）版本与挂卷 requirements.txt / constraints.txt
+    不符（deps.verify() 拒绝启动）；也可能是 PORT_MAP 容器侧端口与 config.API_PORT
+    不一致（sync_api_port() 在一键编排期报错）。
+  * 连不上 MySQL：确认 .env 的 MYSQL_HOST=host.docker.internal 且未设 ADD_HOST_OPT=0；
+    MYSQL_PORT 须等于 MYSQL_HOST_PORT（默认 23608，不一致时启动期报错，
+    需手工改 .env；run.sh 不写回配置文件）；
+    host 网络下应改为 127.0.0.1 并关闭 --add-host。
+  * 一键部署报「找不到对应镜像包」：把两个镜像包放进 docker_image/，或用
+    MYSQL_IMAGE_FILE / APP_IMAGE_FILE 指定路径；镜像已 load 过则不需要包文件。
+  * 一键部署卡在 MySQL 就绪等待：docker logs call_history-mysql 看是否首次初始化
+    或 root 口令与既有数据卷不符（改 MYSQL_ROOT_PASSWORD 不会影响已初始化的卷）。
+  * 分表数不一致：run.sh 启动期直接从挂卷代码的 config.SHARD_COUNT 解析，
+    没有第二份常量；若手工改过 SHARD_COUNT，用
+    ./run.sh exec python3 -m call_history.cli --init-db 补齐分表。
+  * 查询 504：单次查询超过 QUERY_TIMEOUT_SECONDS；503「查询过载」为在途容量
+    （QUERY_WORKERS + query_queue_size() 排队位）满载。PyMySQL 连接/读/写超时保证线程能自行释放。
+    合法批量请求不应必然 503：核对 MAX_PHONE_NUMBERS 是否超过在途容量
+    （validate_runtime() 启动期会拒绝这种配置）。
+  * attempts 触顶（import.exhausted）：冷却 ATTEMPT_COOLDOWN_SECONDS（默认 3600s）
+    后自动重新纳入补导水位，每次重试失败刷新冷却起点，故障恢复无需人工逐日补；
+    急用可 --date 强制重试。
+  * 下载重试：每次重试前重新观察远端签名，上游重传/替换文件不会因旧字节数
+    反复失败；签名失效落 not_ready（正常等待，不累加 attempts）。
+  * 多主机 / 多副本：设 IMPORT_LOCK_BACKEND=mysql 改用会话级 GET_LOCK 互斥；
+    fcntl 后端要求共享 bind mount，把 LOCAL_INCOMING_DIR 移出挂卷会失去互斥。
+    api 单独模式（./run.sh api）也会在启动期校验 PORT_MAP 容器侧端口与
+    config.API_PORT 一致，避免镜像 HEALTHCHECK 静默标 unhealthy。
+  * 容器内权限错误：run.sh 固定 --user HOST_UID:HOST_GID，确认宿主机
+    项目根 data/ 对当前用户可写。
+  * 挂卷未挂上 / 脱卷：镜像内没有任何源码，python3 会直接 ModuleNotFoundError；
+    检查 -v 路径与 PROJECT_ROOT_OVERRIDE。
+  * import.failed 的错误含 MIN_IMPORT_ROWS：文件过了大小/稳定判据但有效行太少，
+    多半是占位文件或上游流水号格式漂移；该文件不会归档、不会标 done，日期仍在水位。
+    确认当天确实无数据后临时调低 MIN_IMPORT_ROWS 并用 ./run.sh once YYYYMMDD 补导。
+    就绪轮询在导入锁外，等待窗口期间手工补导不再被长期占锁挡住。
+  * 退出码 75：常驻 importer 正持有导入锁，稍后重试或先看 ./run.sh logs schedule。
+  * 取数长时间轮询：上游文件 08:40 左右产出，窗口 08:35~10:00 内每 15s 探测；
+    大小需 >= MIN_FILE_SIZE_BYTES 且连续 2 次签名不变。0 字节占位文件不会触发下载。
+    窗口起点之前只低频等待不连 SFTP；窗口已过仍按 IDLE_POLL_INTERVAL_SECONDS
+    低频单次探测，覆盖上游延迟产出（漏导自愈）。
+  * 补导历史文件：./run.sh once YYYYMMDD，历史日期强制单次立即探测，不受窗口限制；
+    已 done 的文件由 import_log 跳过。上游未产出落 not_ready（正常等待、不累加 attempts、
+    不退出水位）；只有真异常才计 attempts，连续失败达 MAX_IMPORT_ATTEMPTS 的日期
+    暂退补导水位，--date 可强制重试（成功后 attempts 清零）。
+  * .part 残留或 running 僵死：每日清理会按 mtime / STALE_RUNNING_SECONDS 清理；
+    等不及可执行 ./run.sh cleanup。

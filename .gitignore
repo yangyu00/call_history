@@ -1,0 +1,27 @@
+# 核心排除规则由 tests/test_deploy_consistency.py 守卫
+.idea/
+.vscode/
+*.iml
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+inbox/
+output/
+*.log
+*.part
+*.tmp
+build/
+dist/
+docker_image/
+mysql_data/
+
+data/incoming/*
+data/archive/*
+data/*.lock
+data/run.log.since
+!data/incoming/.gitkeep
+!data/archive/.gitkeep
